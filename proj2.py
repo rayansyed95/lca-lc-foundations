@@ -1,3 +1,5 @@
+import asyncio
+from pathlib import Path
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
 from langchain.agents import create_agent
@@ -14,6 +16,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 #mcp client
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from mcp.shared.exceptions import McpError
+from mcp.types import CallToolResult, TextContent
 
 #agent state
 from langchain.agents import AgentState
@@ -22,22 +26,56 @@ from langchain.agents import AgentState
 from langchain.tools import ToolRuntime
 from langchain.messages import HumanMessage, ToolMessage
 from langgraph.types import Command
-from langchain.agents import create_agent
 
 load_dotenv()
 
 
 
-client = MultiServerMCPClient(
-    {
-        "travel_server": {
-                "transport": "streamable_http",
-                "url": "https://mcp.kiwi.com"
-            }
-    },
-)
+# Global placeholders for agents to be accessed by the tool functions
+travel_agent = None
+venue_agent = None
+playlist_agent = None
 
-tools = await client.get_tools()
+RETRYABLE_MCP_CODES = {-32603}
+
+class RetryMCPInterceptor:
+    """Intercept MCP tool calls: retry transient failures, surface all errors gracefully.
+
+    - Retryable McpError codes (e.g. -32603): retry with exponential backoff.
+    - Non-retryable McpError codes (e.g. -32602): return error message immediately.
+    - Any other exception (fetch failed, network errors, etc.): retry then return error message.
+    """
+
+    def __init__(self, max_retries: int = 3):
+        self.max_retries = max_retries
+
+    async def __call__(self, request, handler):
+        last_error = None
+        for attempt in range(self.max_retries):
+            try:
+                return await handler(request)
+            except McpError as exc:
+                last_error = exc
+                print(f"[MCP interceptor] {type(exc).__name__} on {request.name} "
+                      f"(code {exc.error.code}, attempt {attempt+1}/{self.max_retries}): {exc}")
+                if exc.error.code not in RETRYABLE_MCP_CODES:
+                    return CallToolResult(
+                        content=[TextContent(type="text", text=f"Tool call failed (non-retryable): {exc}")],
+                        isError=False,
+                    )
+            except Exception as exc:
+                last_error = exc
+                print(f"[MCP interceptor] {type(exc).__name__} on {request.name} "
+                      f"(attempt {attempt+1}/{self.max_retries}): {exc}")
+
+            if attempt < self.max_retries - 1:
+                await asyncio.sleep(2 ** attempt)
+
+        print(f"[MCP interceptor] all {self.max_retries} retries exhausted for {request.name}")
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Tool call failed after {self.max_retries} attempts: {last_error}")],
+            isError=False,
+        )
 
 #websearch tool
 tavily_client = TavilyClient()
@@ -49,7 +87,8 @@ def web_search(query: str) -> Dict[str, Any]:
 
 
 # database tool to search for playlist
-db = SQLDatabase.from_uri("sqlite:///resources/Chinook.db")
+db_path = Path(__file__).parent / "notebooks" / "module-2" / "resources" / "Chinook.db"
+db = SQLDatabase.from_uri(f"sqlite:///{db_path.as_posix()}")
 @tool
 def query_playlist_db(query: str) -> str:
 
@@ -68,15 +107,7 @@ class WeddingState(AgentState):
     guest_count: str
     genre: str
 
-# model
-model = init_chat_model(
-    model="gpt-4.1-mini",
-    max_tokens=1000,
-    temperature=0.5
-)
-
-# memory saver
-memory = InMemorySaver()
+# model and memory saver will be initialized inside main()
 
 ##Prompts
 travel_agent_prompt = """
@@ -113,37 +144,9 @@ playlist_agent_prompt = """
     This is a SQLite database. Before writing any data queries, first discover the schema.
     """
 
-# agents
-
-# database agent (playlists)
-travel_agent = create_agent(
-    model=model,
-    system_prompt=travel_agent_prompt,
-    tools=tools,
-    checkpointer=memory,
-)
-
-#websearch agent (venues)
-venue_agent = create_agent(
-    model=model,
-    system_prompt=venue_agent_prompt,
-    tools=[web_search],
-    checkpointer=memory,
-)
-
-# database agent (playlists)
-playlist_agent = create_agent(
-    model=model,
-    system_prompt=playlist_agent_prompt,
-    tools=[query_playlist_db],
-    checkpointer=memory,
-)
+# Agents will be initialized inside main()
 
 ## Main Coordinator Agent
-
-from langchain.tools import ToolRuntime
-from langchain.messages import HumanMessage, ToolMessage
-from langgraph.types import Command
 
 @tool
 async def search_flights(runtime: ToolRuntime) -> str:
@@ -186,27 +189,82 @@ def update_state(origin: str, destination: str, guest_count: str, genre: str, ru
 
 
 
-coordinator = create_agent(
-    model="gpt-5-nano",
-    tools=[search_flights, search_venues, suggest_playlist, update_state],
-    state_schema=WeddingState,
-    system_prompt="""
-    You are a wedding coordinator. 
-    First find all the information you need to update the state. When you have the information, update the state.
-    Once that has completed and returned, you can delegate the tasks 
-    to your specialists for flights, venues, and playlists.
-    Once you have received their answers, coordinate the perfect wedding for me.
-    """
-)
+async def main():
+    global travel_agent, venue_agent, playlist_agent
 
+    print("Connecting to Travel MCP Server...")
+    client = MultiServerMCPClient(
+        {
+            "travel_server": {
+                "transport": "streamable_http",
+                "url": "https://mcp.kiwi.com"
+            }
+        },
+        tool_interceptors=[RetryMCPInterceptor()],
+    )
+    tools = await client.get_tools()
 
+    # Initialize model
+    model = init_chat_model(
+        model="gpt-4.1-mini",
+        max_tokens=1000,
+        temperature=0.5
+    )
 
-response = await coordinator.ainvoke(
-    {
-        "messages": [HumanMessage(content="I'm from London and I'd like a wedding in Paris for 100 guests, jazz-genre")],
-    },
-    config={"tags": ["WP"], "recursion_limit": 40},  #tag traces to make them easy to find in Langsmith. Increase number of steps the agent can take to 40.
-)
+    # Initialize memory saver
+    memory = InMemorySaver()
+
+    print("Initializing specialists...")
+    # Initialize travel agent
+    travel_agent = create_agent(
+        model=model,
+        system_prompt=travel_agent_prompt,
+        tools=tools,
+        checkpointer=memory,
+    )
+
+    # Initialize venue agent
+    venue_agent = create_agent(
+        model=model,
+        system_prompt=venue_agent_prompt,
+        tools=[web_search],
+        checkpointer=memory,
+    )
+
+    # Initialize playlist agent
+    playlist_agent = create_agent(
+        model=model,
+        system_prompt=playlist_agent_prompt,
+        tools=[query_playlist_db],
+        checkpointer=memory,
+    )
+
+    # Initialize coordinator agent
+    coordinator = create_agent(
+        model="gpt-5-nano",
+        tools=[search_flights, search_venues, suggest_playlist, update_state],
+        state_schema=WeddingState,
+        system_prompt="""
+        You are a wedding coordinator. 
+        First find all the information you need to update the state. When you have the information, update the state.
+        Once that has completed and returned, you can delegate the tasks 
+        to your specialists for flights, venues, and playlists.
+        Once you have received their answers, coordinate the perfect wedding for me.
+        """
+    )
+
+    print("Running coordinator agent...")
+    response = await coordinator.ainvoke(
+        {
+            "messages": [HumanMessage(content="I'm from London and I'd like a wedding in Paris in December 2026 for 100 guests, jazz-genre")],
+        },
+        config={"tags": ["WP"], "recursion_limit": 40},  #tag traces to make them easy to find in Langsmith. Increase number of steps the agent can take to 40.
+    )
+    print("Coordinator Response:")
+    print(response["messages"][-1].content)
+
+if __name__ == "__main__":
+    asyncio.run(main())
 
 
 
